@@ -50,11 +50,32 @@ var (
 	ErrClientBusy = errors.New("NekoDB client concurrency limit reached; request was not sent")
 )
 
-func writeRejected(operation string, response v1.Response) error {
-	if !response.OK && response.Code == v1.CodeTransactionConflict {
-		return fmt.Errorf("NekoDB %s was rejected: %w", operation, ErrTransactionConflict)
+// RejectionError describes a rejected write or an invalid success response.
+// Code preserves the server's response code, even when it is empty.
+type RejectionError struct {
+	Operation string
+	Code      string
+	// OK is true when the server reported success but the response failed validation.
+	OK bool
+}
+
+func (e *RejectionError) Error() string {
+	if e.OK {
+		return fmt.Sprintf("NekoDB %s returned an invalid response", e.Operation)
 	}
-	return fmt.Errorf("NekoDB %s was rejected: %s", operation, response.Code)
+	return fmt.Sprintf("NekoDB %s was rejected: %s", e.Operation, e.Code)
+}
+
+// Unwrap preserves errors.Is matching for a server-reported transaction conflict.
+func (e *RejectionError) Unwrap() error {
+	if !e.OK && e.Code == v1.CodeTransactionConflict {
+		return ErrTransactionConflict
+	}
+	return nil
+}
+
+func writeRejected(operation string, response v1.Response) error {
+	return &RejectionError{Operation: operation, Code: response.Code, OK: response.OK}
 }
 
 type Config struct {
@@ -709,7 +730,7 @@ func (c *Client) CounterCompareAndSwap(ctx context.Context, namespace, guildID, 
 	}
 	if response.Counter == nil || response.CounterExists == nil || !*response.CounterExists || response.Receipt == nil ||
 		response.Balance != nil || response.Daily != nil || response.Transfer != nil || response.SetChanged != nil || response.SortedSet != nil {
-		return 0, response.Duplicate, v1.Receipt{}, errors.New("NekoDB counter compare-and-swap returned an invalid response")
+		return 0, response.Duplicate, v1.Receipt{}, writeRejected("counter compare-and-swap", response)
 	}
 	return *response.Counter, response.Duplicate, *response.Receipt, nil
 }

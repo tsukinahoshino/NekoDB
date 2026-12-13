@@ -548,8 +548,12 @@ distinct from `COMMIT_UNKNOWN`, where the caller must first resolve the stored
 receipt or reopen the database before deciding what happened.
 For counter, hash, set, list and sorted-set writes, Go callers can check
 `errors.Is(err, client.ErrTransactionConflict)`; retries remain explicit.
-This is not `COUNTER_CONFLICT`, which means a compare-and-swap expectation did
-not match and requires a fresh read before another attempt. The existing
+`errors.As` can retrieve a `*client.RejectionError` with the original server
+code, for example `UNAVAILABLE`. An invalid success response also returns
+that type with `OK: true`, but does not match the transaction-conflict sentinel.
+The compare-and-swap code `COUNTER_CONFLICT` still maps to
+`client.ErrCounterConflict`: the expectation did not match and requires a
+fresh read before another attempt. The existing
 [Pawprints reporter](pawprints.md) records `TRANSACTION_CONFLICT` under its own
 code. These bounded records measure observed request failures, not internal
 retry attempts, and can be dropped under load.
