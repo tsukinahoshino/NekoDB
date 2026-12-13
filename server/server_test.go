@@ -27,6 +27,7 @@ import (
 
 	"github.com/Reina-Kousaka1/NekoDB/client"
 	"github.com/Reina-Kousaka1/NekoDB/command"
+	"github.com/Reina-Kousaka1/NekoDB/datatype"
 	"github.com/Reina-Kousaka1/NekoDB/internal/securefile"
 	v1 "github.com/Reina-Kousaka1/NekoDB/protocol/v1"
 	"github.com/Reina-Kousaka1/NekoDB/storage"
@@ -2534,5 +2535,42 @@ func TestRevokedClientSerialIsRejectedByTLSVerifier(t *testing.T) {
 	state := tls.ConnectionState{NegotiatedProtocol: "nekodb/1", PeerCertificates: []*x509.Certificate{leaf}}
 	if err := tlsConfigForState(server.tlsState.Load()).VerifyConnection(state); err == nil {
 		t.Fatal("revoked client certificate passed verifier")
+	}
+}
+
+func TestDataTypeWriteConflictMapping(t *testing.T) {
+	collection := func(err error) string {
+		code, _ := collectionError(err)
+		return code
+	}
+	mappers := []struct {
+		name string
+		code func(error) string
+	}{
+		{"hash-write", collection},
+		{"set-write", collection},
+		{"list-write", collection},
+		{"counter-write", func(err error) string { return counterError(v1.Response{}, err).Code }},
+		{"sorted-set-write", func(err error) string { return sortedSetError(v1.Response{}, err).Code }},
+	}
+	for _, mapper := range mappers {
+		t.Run(mapper.name, func(t *testing.T) {
+			for _, tt := range []struct {
+				err  error
+				want string
+			}{
+				{fmt.Errorf("write failed: %w", storage.ErrTransactionConflict), v1.CodeTransactionConflict},
+				{storage.ErrOutcomeUnknown, "COMMIT_UNKNOWN"},
+				{storage.ErrIdempotencyConflict, "IDEMPOTENCY_CONFLICT"},
+				{errors.New("other service failure"), "UNAVAILABLE"},
+			} {
+				if got := mapper.code(tt.err); got != tt.want {
+					t.Errorf("error %v mapped to %q, want %q", tt.err, got, tt.want)
+				}
+			}
+		})
+	}
+	if got := counterError(v1.Response{}, datatype.ErrCounterConflict).Code; got != "COUNTER_CONFLICT" {
+		t.Fatalf("compare-and-swap mismatch mapped to %q", got)
 	}
 }

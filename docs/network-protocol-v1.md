@@ -546,6 +546,13 @@ committed. A caller may retry the same logical request with the same
 idempotency key, subject to the operation's current business rules. This is
 distinct from `COMMIT_UNKNOWN`, where the caller must first resolve the stored
 receipt or reopen the database before deciding what happened.
+For counter, hash, set, list and sorted-set writes, Go callers can check
+`errors.Is(err, client.ErrTransactionConflict)`; retries remain explicit.
+This is not `COUNTER_CONFLICT`, which means a compare-and-swap expectation did
+not match and requires a fresh read before another attempt. The existing
+[Pawprints reporter](pawprints.md) records `TRANSACTION_CONFLICT` under its own
+code. These bounded records measure observed request failures, not internal
+retry attempts, and can be dropped under load.
 
 The server detects the earlier unscoped economy key layout at startup and
 refuses service with `ErrLegacyEconomyRequiresMigration`. It does not guess

@@ -42,10 +42,20 @@ var stockAssetPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
 var (
 	ErrTLSIdentityChanged = errors.New("NekoDB client TLS identity changed during connection setup; retry with the same idempotency key")
-	ErrCounterConflict    = errors.New("NekoDB counter compare-and-swap conflict")
+	// ErrTransactionConflict means the write did not commit after contention.
+	// Callers may retry the same logical write with the original idempotency key.
+	ErrTransactionConflict = errors.New(v1.CodeTransactionConflict)
+	ErrCounterConflict     = errors.New("NekoDB counter compare-and-swap conflict")
 	// ErrClientBusy means the request was rejected before opening a connection.
 	ErrClientBusy = errors.New("NekoDB client concurrency limit reached; request was not sent")
 )
+
+func writeRejected(operation string, response v1.Response) error {
+	if !response.OK && response.Code == v1.CodeTransactionConflict {
+		return fmt.Errorf("NekoDB %s was rejected: %w", operation, ErrTransactionConflict)
+	}
+	return fmt.Errorf("NekoDB %s was rejected: %s", operation, response.Code)
+}
 
 type Config struct {
 	Address    string
@@ -670,7 +680,7 @@ func (c *Client) CounterAdd(ctx context.Context, namespace, guildID, name string
 	}
 	if !response.OK || response.Counter == nil || response.CounterExists == nil || !*response.CounterExists || response.Receipt == nil ||
 		response.Balance != nil || response.Daily != nil || response.Transfer != nil || response.SetChanged != nil || response.SortedSet != nil {
-		return 0, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB counter add was rejected: %s", response.Code)
+		return 0, response.Duplicate, v1.Receipt{}, writeRejected("counter add", response)
 	}
 	return *response.Counter, response.Duplicate, *response.Receipt, nil
 }
@@ -695,7 +705,7 @@ func (c *Client) CounterCompareAndSwap(ctx context.Context, namespace, guildID, 
 		if response.Code == "COUNTER_CONFLICT" {
 			return 0, false, v1.Receipt{}, ErrCounterConflict
 		}
-		return 0, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB counter compare-and-swap was rejected: %s", response.Code)
+		return 0, response.Duplicate, v1.Receipt{}, writeRejected("counter compare-and-swap", response)
 	}
 	if response.Counter == nil || response.CounterExists == nil || !*response.CounterExists || response.Receipt == nil ||
 		response.Balance != nil || response.Daily != nil || response.Transfer != nil || response.SetChanged != nil || response.SortedSet != nil {
@@ -737,7 +747,7 @@ func (c *Client) SortedSetAdd(ctx context.Context, namespace, guildID, name, mem
 		return false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.SetChanged == nil || response.Receipt == nil || response.SetExists != nil || response.SetScore != nil || response.SortedSet != nil {
-		return false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB sorted-set add was rejected: %s", response.Code)
+		return false, response.Duplicate, v1.Receipt{}, writeRejected("sorted-set add", response)
 	}
 	return *response.SetChanged, response.Duplicate, *response.Receipt, nil
 }
@@ -755,7 +765,7 @@ func (c *Client) SortedSetRemove(ctx context.Context, namespace, guildID, name, 
 		return false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.SetChanged == nil || response.Receipt == nil || response.SetExists != nil || response.SetScore != nil || response.SortedSet != nil {
-		return false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB sorted-set remove was rejected: %s", response.Code)
+		return false, response.Duplicate, v1.Receipt{}, writeRejected("sorted-set remove", response)
 	}
 	return *response.SetChanged, response.Duplicate, *response.Receipt, nil
 }
@@ -834,7 +844,7 @@ func (c *Client) HashSet(ctx context.Context, namespace, guildID, name, field st
 		return false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Changed == nil || !*response.Changed || response.Receipt == nil {
-		return false, v1.Receipt{}, fmt.Errorf("NekoDB hash set was rejected: %s", response.Code)
+		return false, v1.Receipt{}, writeRejected("hash set", response)
 	}
 	return response.Duplicate, *response.Receipt, nil
 }
@@ -846,7 +856,7 @@ func (c *Client) HashDelete(ctx context.Context, namespace, guildID, name, field
 		return false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Changed == nil || response.Receipt == nil {
-		return false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB hash delete was rejected: %s", response.Code)
+		return false, response.Duplicate, v1.Receipt{}, writeRejected("hash delete", response)
 	}
 	return *response.Changed, response.Duplicate, *response.Receipt, nil
 }
@@ -884,7 +894,7 @@ func (c *Client) SetAdd(ctx context.Context, namespace, guildID, name, member, r
 		return false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Changed == nil || response.Receipt == nil {
-		return false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB set add was rejected: %s", response.Code)
+		return false, response.Duplicate, v1.Receipt{}, writeRejected("set add", response)
 	}
 	return *response.Changed, response.Duplicate, *response.Receipt, nil
 }
@@ -896,7 +906,7 @@ func (c *Client) SetRemove(ctx context.Context, namespace, guildID, name, member
 		return false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Changed == nil || response.Receipt == nil {
-		return false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB set remove was rejected: %s", response.Code)
+		return false, response.Duplicate, v1.Receipt{}, writeRejected("set remove", response)
 	}
 	return *response.Changed, response.Duplicate, *response.Receipt, nil
 }
@@ -943,7 +953,7 @@ func (c *Client) listPush(ctx context.Context, action, namespace, guildID, name 
 		return false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Changed == nil || !*response.Changed || response.Receipt == nil {
-		return false, v1.Receipt{}, fmt.Errorf("NekoDB list push was rejected: %s", response.Code)
+		return false, v1.Receipt{}, writeRejected("list push", response)
 	}
 	return response.Duplicate, *response.Receipt, nil
 }
@@ -964,7 +974,7 @@ func (c *Client) listPop(ctx context.Context, action, namespace, guildID, name, 
 		return nil, false, false, v1.Receipt{}, err
 	}
 	if !response.OK || response.Receipt == nil {
-		return nil, false, response.Duplicate, v1.Receipt{}, fmt.Errorf("NekoDB list pop was rejected: %s", response.Code)
+		return nil, false, response.Duplicate, v1.Receipt{}, writeRejected("list pop", response)
 	}
 	return append([]byte(nil), response.Value...), response.Found, response.Duplicate, *response.Receipt, nil
 }

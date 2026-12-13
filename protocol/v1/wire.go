@@ -34,6 +34,9 @@ const (
 	MaxEconomyAuditEntries = 100_000
 )
 
+// CodeTransactionConflict means the transaction did not commit after contention.
+const CodeTransactionConflict = "TRANSACTION_CONFLICT"
+
 var ErrInvalidFrame = errors.New("invalid NekoDB protocol frame")
 
 type Request struct {
