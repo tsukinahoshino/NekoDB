@@ -7,6 +7,7 @@ import (
 	"errors"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Reina-Kousaka1/NekoDB/storage"
 )
@@ -96,6 +97,7 @@ func VerifyAllIndexes(store *storage.Store) (IndexCatalogStats, error) {
 	if store == nil {
 		return IndexCatalogStats{}, ErrInvalidCollection
 	}
+	now := time.Now().UTC()
 	var total IndexCatalogStats
 	err := store.View(func(tx storage.ReadTx) error {
 		schemas, err := readCollectionSchemasFrom(tx)
@@ -127,7 +129,7 @@ func VerifyAllIndexes(store *storage.Store) (IndexCatalogStats, error) {
 					return ErrSchemaMismatch
 				}
 			case strings.HasPrefix(key, "_doc/"):
-				return verifyCatalogDocument(tx, states, key, value)
+				return verifyCatalogDocument(tx, states, key, value, now)
 			case strings.HasPrefix(key, "_idx/"):
 				return verifyCatalogSecondaryIndex(states, key)
 			case strings.HasPrefix(key, "_uniq/"):
@@ -210,7 +212,7 @@ func splitIndexSuffix3(value string) (first, second, third string, ok bool) {
 	return first, second, third, ok && !strings.Contains(third, "/")
 }
 
-func verifyCatalogDocument(tx storage.ReadTx, states map[string]*indexVerificationState, key string, value []byte) error {
+func verifyCatalogDocument(tx storage.ReadTx, states map[string]*indexVerificationState, key string, value []byte, now time.Time) error {
 	state, id, err := catalogKeyParts(states, key, "_doc/")
 	if err != nil {
 		return err
@@ -230,6 +232,10 @@ func verifyCatalogDocument(tx storage.ReadTx, states map[string]*indexVerificati
 	if err := validateDocumentConstraints(fields, collection.constraints); err != nil {
 		return ErrConstraintViolation
 	}
+	expired, err := isExpiredAt(tx, collection.name, id, now)
+	if err != nil {
+		return ErrIndexCorrupt
+	}
 	for field, indexedValue := range indexedValues {
 		counts := state.fields[field]
 		if counts == nil {
@@ -243,10 +249,11 @@ func verifyCatalogDocument(tx storage.ReadTx, states map[string]*indexVerificati
 		index := collection.byField[field]
 		if index.Unique {
 			ownerMatches, exists := tx.ValueEquals(uniqueKey(collection.name, field, indexedValue), []byte(id))
-			if !exists || !ownerMatches {
+			if exists && ownerMatches {
+				counts.expectedUnique++
+			} else if !expired {
 				return ErrIndexCorrupt
 			}
-			counts.expectedUnique++
 		}
 		if index.Range {
 			ordered, err := orderedFromEncoded(indexedValue)
@@ -315,6 +322,7 @@ func buildIndexRebuildPlans(store *storage.Store) ([]indexRebuildPlan, error) {
 	if err != nil {
 		return nil, err
 	}
+	now := time.Now().UTC()
 	plans := make([]indexRebuildPlan, 0, len(schemas))
 	err = store.View(func(tx storage.ReadTx) error {
 		for _, definition := range schemas {
@@ -323,6 +331,7 @@ func buildIndexRebuildPlans(store *storage.Store) ([]indexRebuildPlan, error) {
 				return ErrSchemaMismatch
 			}
 			expected := make(map[string][]byte)
+			expiredOwners := make(map[string][]byte)
 			plan := indexRebuildPlan{}
 			if err := scanAll(tx, documentPrefix(collection.name), func(entry storage.Entry) error {
 				id := strings.TrimPrefix(entry.Key, documentPrefix(collection.name))
@@ -340,12 +349,23 @@ func buildIndexRebuildPlans(store *storage.Store) ([]indexRebuildPlan, error) {
 				if err != nil {
 					return ErrIndexCorrupt
 				}
+				expired, err := isExpiredAt(tx, collection.name, id, now)
+				if err != nil {
+					return ErrIndexCorrupt
+				}
 				for field, value := range values {
 					mutations, err := collection.addIndexMutations(id, field, value)
 					if err != nil {
 						return ErrIndexCorrupt
 					}
 					for _, mutation := range mutations {
+						if expired && collection.byField[field].Unique && mutation.Key == uniqueKey(collection.name, field, value) {
+							// Preserve an existing expired owner only if no live document claims the key.
+							if matches, exists := tx.ValueEquals(mutation.Key, mutation.Value); exists && matches {
+								expiredOwners[mutation.Key] = mutation.Value
+							}
+							continue
+						}
 						if prior, exists := expected[mutation.Key]; exists && !bytes.Equal(prior, mutation.Value) {
 							return ErrIndexCorrupt
 						}
@@ -356,6 +376,12 @@ func buildIndexRebuildPlans(store *storage.Store) ([]indexRebuildPlan, error) {
 				return nil
 			}); err != nil {
 				return err
+			}
+
+			for key, owner := range expiredOwners {
+				if _, live := expected[key]; !live {
+					expected[key] = owner
+				}
 			}
 
 			old := make(map[string][]byte)
@@ -448,6 +474,7 @@ func (c *Collection) VerifyIndexes() (IndexStats, error) {
 	if c == nil || c.store == nil {
 		return IndexStats{}, ErrInvalidCollection
 	}
+	now := time.Now().UTC()
 	var stats IndexStats
 	err := c.store.View(func(tx storage.ReadTx) error {
 		persistedSchema, ok := tx.Get(schemaKey(c.name))
@@ -482,6 +509,10 @@ func (c *Collection) VerifyIndexes() (IndexStats, error) {
 				if err := validateDocumentConstraints(fields, c.constraints); err != nil {
 					return ErrConstraintViolation
 				}
+				expired, err := isExpiredAt(tx, c.name, id, now)
+				if err != nil {
+					return ErrIndexCorrupt
+				}
 				for field, indexedValue := range values {
 					indexedIDMatches, exists := tx.ValueEquals(indexPrefix(c.name, field, indexedValue)+id, []byte(id))
 					if !exists || !indexedIDMatches {
@@ -490,10 +521,11 @@ func (c *Collection) VerifyIndexes() (IndexStats, error) {
 					expectedSecondary[field]++
 					if c.byField[field].Unique {
 						ownerMatches, exists := tx.ValueEquals(uniqueKey(c.name, field, indexedValue), []byte(id))
-						if !exists || !ownerMatches {
+						if exists && ownerMatches {
+							expectedUnique[field]++
+						} else if !expired {
 							return ErrIndexCorrupt
 						}
-						expectedUnique[field]++
 					}
 					if c.byField[field].Range {
 						ordered, err := orderedFromEncoded(indexedValue)

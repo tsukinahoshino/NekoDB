@@ -454,6 +454,7 @@ func validateDocumentConstraints(fields map[string]any, constraints []FieldConst
 }
 
 func validateCollectionDocuments(tx storage.ReadTx, collection *Collection) error {
+	now := time.Now().UTC()
 	uniqueValues := make(map[string]string)
 	prefix := documentPrefix(collection.name)
 	_, err := tx.ScanAllEach(prefix, storage.MaxLiveKeys, func(key string, value []byte) error {
@@ -478,7 +479,22 @@ func validateCollectionDocuments(tx storage.ReadTx, collection *Collection) erro
 			}
 			uniqueKey := field + "/" + value
 			if owner, exists := uniqueValues[uniqueKey]; exists && owner != id {
-				return storage.ErrCorrupt
+				// Only check TTL when two documents claim the same value.
+				// Reading a TTL key for every document would exhaust the transaction read budget.
+				expired, err := isExpiredAt(tx, collection.name, id, now)
+				if err != nil {
+					return err
+				}
+				if expired {
+					continue
+				}
+				ownerExpired, err := isExpiredAt(tx, collection.name, owner, now)
+				if err != nil {
+					return err
+				}
+				if !ownerExpired {
+					return storage.ErrCorrupt
+				}
 			}
 			uniqueValues[uniqueKey] = id
 		}

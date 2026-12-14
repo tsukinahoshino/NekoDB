@@ -85,6 +85,19 @@ func TestExpiredUniqueOwnerCanBeReclaimedAndCleanupPreservesNewOwner(t *testing.
 	if _, err := items.Put("new-owner", "user-new", json.RawMessage(`{"handle":"mooncat"}`)); err != nil {
 		t.Fatalf("expired unique owner blocked claim: %v", err)
 	}
+	if _, err := items.VerifyIndexes(); err != nil {
+		t.Fatalf("collection verification after unique reclaim: %v", err)
+	}
+	if _, err := VerifyAllIndexes(store); err != nil {
+		t.Fatalf("catalog verification after unique reclaim: %v", err)
+	}
+	if stats, err := RebuildIndexesOffline(store); err != nil || stats.ChangedEntries != 0 {
+		t.Fatalf("rebuilding valid reclaimed index: stats=%+v err=%v", stats, err)
+	}
+	items, err = items.MigrateSchema("migrate-after-reclaim", nil)
+	if err != nil {
+		t.Fatalf("schema migration after unique reclaim: %v", err)
+	}
 	if removed, err := items.DeleteExpired("remove-old", 1); err != nil || removed != 1 {
 		t.Fatalf("expired owner cleanup removed=%d err=%v", removed, err)
 	}
